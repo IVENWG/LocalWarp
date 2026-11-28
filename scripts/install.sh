@@ -94,10 +94,10 @@ DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${BINARY_ASSET
 # diverge (for example right after tagging a new Connector version).
 # BEGIN PINNED CHECKSUMS
 case "${BINARY_ASSET}" in
-    LocalWarp-Connector-macos-arm64)       PINNED_SHA256="f6af3a8318a550f9a3a35e2de8150460db75163ef52f0832e77661ca9d395d42" ;;
-    LocalWarp-Connector-macos-x64)         PINNED_SHA256="65d5ccacd29473cdcaffc1ab5ced8e9e8b526fa521684a254ad07543c2e78812" ;;
-    LocalWarp-Connector-linux-x64)         PINNED_SHA256="d226581792c94bd5aa11e9ed2e29eefaec646d71bb871f86c1f406b8eff469ce" ;;
-    LocalWarp-Connector-windows-x64.exe)   PINNED_SHA256="a3c7a3440eb25724baecac0793715008723eee2f2a508cea3ffc67f503765b97" ;;
+    LocalWarp-Connector-macos-arm64)       PINNED_SHA256="996f5898fb762fe7f0998e95d61ba40d55a599cb3c59a60e4c31238fe472c029" ;;
+    LocalWarp-Connector-macos-x64)         PINNED_SHA256="06dbac0b3393b8deb3dd079a4186e87c10fb463c16bb68f86bbde749c197e99d" ;;
+    LocalWarp-Connector-linux-x64)         PINNED_SHA256="c6c59d68145b2dbcd34df85c670eba0cd0ec240dcc396586134bc83d1cd6300c" ;;
+    LocalWarp-Connector-windows-x64.exe)   PINNED_SHA256="c419f1135ff00b369c411ee34180927dadf346f087bdb303dfede720d62b6bee" ;;
     *)                                     PINNED_SHA256="" ;;
 esac
 # END PINNED CHECKSUMS
