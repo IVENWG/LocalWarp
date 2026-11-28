@@ -27,6 +27,7 @@ if os.path.join(base_dir, "src/poc") not in sys.path:
     sys.path.insert(0, os.path.join(base_dir, "src/poc"))
 
 from iap2_accessory_location import (  # noqa: E402
+    DEFAULT_MICRO_JITTER_METERS,
     AccessoryLocationSession,
     AuthenticationRequiredError,
     Iap2Link,
@@ -34,6 +35,7 @@ from iap2_accessory_location import (  # noqa: E402
     LocalMfiIdentity,
     LocationTarget,
     LockdownCarkitStream,
+    UnsupportedAccessoryDeviceError,
     validate_coordinates,
 )
 
@@ -47,6 +49,8 @@ IDENTITY_STATE_INVALID = "invalid"
 
 # 会话采用无限长连接持久运行；绝不主动分片断开，避免产生外设断流空窗期
 SESSION_CHUNK_SECONDS = float("inf")
+FAST_BURST_SECONDS = 10.0
+GRACEFUL_STOP_TIMEOUT_SECONDS = 0.9
 MAX_BACKOFF_SECONDS = 30.0
 RECENT_EVENT_LIMIT = 30
 
@@ -119,6 +123,7 @@ class _SessionState:
     target: LocationTarget
     interval: float
     started_at: float
+    micro_jitter: bool = False
     # 运行进度（由 emit 事件与分片 summary 更新）
     identified: bool = False
     authenticated: bool = False
@@ -127,6 +132,8 @@ class _SessionState:
     events: List[str] = field(default_factory=list)
     # USB 上实际设备（default runner 从 lockdown 读取；与请求 serial 无关）
     device: Optional[Dict[str, Any]] = None
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    active_session: Optional[AccessoryLocationSession] = None
 
     def record(self, **event: Any) -> None:
         name = str(event.get("event", "?"))
@@ -196,7 +203,8 @@ class AccessoryLocationManager:
 
     async def start(self, latitude: float, longitude: float, *,
                     serial: Optional[str] = None,
-                    interval: float = 1.0) -> Dict[str, Any]:
+                    interval: float = 1.0,
+                    micro_jitter: bool = False) -> Dict[str, Any]:
         async with self._lock:
             if self._task is not None and not self._task.done():
                 raise AccessoryLocationError(
@@ -207,7 +215,8 @@ class AccessoryLocationManager:
             state = _SessionState(serial=serial,
                                   target=LocationTarget(float(latitude), float(longitude)),
                                   interval=float(interval),
-                                  started_at=time.time())
+                                  started_at=time.time(),
+                                  micro_jitter=bool(micro_jitter))
             self._state = state
             self._task = asyncio.create_task(self._run_loop(state))
             self._guard_task = asyncio.create_task(self._expiry_guard_loop(state))
@@ -223,10 +232,17 @@ class AccessoryLocationManager:
         validate_coordinates(latitude, longitude)
         state.target.latitude = float(latitude)
         state.target.longitude = float(longitude)
+        state.target.version += 1
+        if state.active_session is not None:
+            state.active_session.notify_target_updated(
+                reset_kalman=True,
+                burst_seconds=FAST_BURST_SECONDS,
+            )
         return self.status()
 
     async def stop(self) -> Dict[str, Any]:
         async with self._lock:
+            state = self._state
             task, self._task = self._task, None
             guard, self._guard_task = self._guard_task, None
         if guard is not None and not guard.done():
@@ -236,11 +252,27 @@ class AccessoryLocationManager:
             except (asyncio.CancelledError, Exception):
                 pass
         if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+            if state is not None and state.active_session is not None:
+                state.stop_event.set()
+                state.active_session.notify_target_updated(
+                    reset_kalman=False, burst_seconds=0.0)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(task),
+                        timeout=GRACEFUL_STOP_TIMEOUT_SECONDS,
+                    )
+                except (TimeoutError, asyncio.CancelledError, Exception):
+                    pass
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        elif state is not None:
+            state.stop_event.set()
+        if state is not None and state.last_error is None:
+            state.last_error = "session stopped"
         return self.status()
 
     def _current_identity_state(self) -> str:
@@ -299,6 +331,7 @@ class AccessoryLocationManager:
             "target": {"latitude": state.target.latitude,
                        "longitude": state.target.longitude},
             "interval": state.interval,
+            "micro_jitter": state.micro_jitter,
             "started_at": state.started_at,
             "identified": state.identified,
             "authenticated": state.authenticated,
@@ -311,10 +344,10 @@ class AccessoryLocationManager:
     # ---- 内部 ------------------------------------------------------------
 
     async def _run_loop(self, state: _SessionState) -> None:
-        """分片运行 + 指数退避重连；确定性失败（身份缺失/无效）立即终止。"""
+        """分片运行 + 指数退避重连；确定性失败（身份缺失/无效、iPad 不支持）立即终止。"""
         backoff = 1.0
         try:
-            while True:
+            while not state.stop_event.is_set():
                 try:
                     await self._runner(state)
                     state.record(event="session_chunk_completed")
@@ -326,8 +359,13 @@ class AccessoryLocationManager:
                         f"accessory authentication requires a user-supplied "
                         f"identity: {error}")
                     return
+                except UnsupportedAccessoryDeviceError as error:
+                    state.last_error = str(error)
+                    return
                 except Exception as error:  # noqa: BLE001 - 重连循环兜底
                     state.last_error = str(error)
+                if state.stop_event.is_set():
+                    return
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
         except asyncio.CancelledError:
@@ -340,14 +378,32 @@ class AccessoryLocationManager:
         # serial 是请求指定的目标设备；缺省让 usbmux 选第一台 USB 设备
         stream = await LockdownCarkitStream.open(udid=state.serial)
         # serial 只是请求回显；机型/UDID 必须来自实际 USB 设备
-        state.device = stream.device_info
+        device_info = stream.device_info
+        state.device = device_info
+        product_type = str((device_info or {}).get("product_type") or "")
+        if product_type.lower().startswith("ipad"):
+            await stream.close()
+            raise UnsupportedAccessoryDeviceError(
+                "iPadOS does not support CarPlay/CarKit (com.apple.carkit.service); "
+                "accessory location requires an iPhone."
+            )
         link = Iap2Link(stream, state.record)
         try:
             await link.handshake()
             session = AccessoryLocationSession(link, identity, state.record, carplay=False)
+            state.active_session = session
             summary = await session.run(
-                send=True, duration=SESSION_CHUNK_SECONDS,
-                interval=state.interval, target=state.target)
+                send=True,
+                duration=SESSION_CHUNK_SECONDS,
+                interval=state.interval,
+                target=state.target,
+                stop_event=state.stop_event,
+                fast_burst_seconds=FAST_BURST_SECONDS,
+                micro_jitter_meters=(
+                    DEFAULT_MICRO_JITTER_METERS if state.micro_jitter else 0.0
+                ),
+            )
             state.absorb(summary)
         finally:
+            state.active_session = None
             await link.close()

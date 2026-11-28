@@ -41,6 +41,7 @@ import asyncio
 import json
 import math
 import os
+import random
 import secrets
 import struct
 import sys
@@ -114,6 +115,10 @@ LINK_OFFER = struct.pack(">BBHHHBB", 1, 1, 4096, 2000, 22, 5, 1) + CONTROL_SESSI
 MAX_PACKET = 4096
 MAX_IDENTITY_BYTES = 16 * 1024
 MIN_SEND_INTERVAL = 1.0
+MIN_PEER_INTERVAL = 0.2
+FAST_BURST_INTERVAL = 0.2
+DEFAULT_MICRO_JITTER_METERS = 0.6
+LINK_MAX_SEND_ATTEMPTS = 6
 
 
 class ProtocolError(ValueError):
@@ -122,6 +127,10 @@ class ProtocolError(ValueError):
 
 class AuthenticationRequiredError(RuntimeError):
     """手机发起配件认证但本地未配置身份文件。"""
+
+
+class UnsupportedAccessoryDeviceError(RuntimeError):
+    """当前设备不支持 CarKit 外设定位（如 iPadOS），属确定性失败。"""
 
 
 # ---------------------------------------------------------------------------
@@ -261,8 +270,18 @@ def nmea_sentence(body: str) -> str:
     return f"${body}*{checksum:02X}\r\n"
 
 
-def location_sentences(latitude: float, longitude: float,
-                       when: Optional[datetime] = None) -> dict[int, str]:
+def location_sentences(
+    latitude: float,
+    longitude: float,
+    when: Optional[datetime] = None,
+    *,
+    hdop: float = 0.5,
+    fix_quality: int = 2,
+    satellites: int = 12,
+    altitude: float = 10.0,
+    speed_knots: float = 0.0,
+    course_degrees: float = 0.0,
+) -> dict[int, str]:
     when = (when or datetime.now(UTC)).astimezone(UTC)
     lat, north = nmea_coordinate(latitude, True)
     lon, east = nmea_coordinate(longitude, False)
@@ -271,13 +290,64 @@ def location_sentences(latitude: float, longitude: float,
     # （实测 2026-10-25，iPhone XS Max / iOS 15.6.1）
     clock = when.strftime("%H%M%S") + f".{when.microsecond // 1000:03d}"
     date = when.strftime("%d%m%y")
+
+    safe_quality = max(0, min(8, int(fix_quality)))
+    safe_sats = max(0, min(12, int(satellites)))
+    safe_hdop = float(hdop) if math.isfinite(hdop) else 0.5
+    safe_hdop = max(0.1, safe_hdop)
+    safe_alt = float(altitude) if math.isfinite(altitude) else 10.0
+    safe_speed = max(0.0, float(speed_knots) if math.isfinite(speed_knots) else 0.0)
+    safe_course = (
+        float(course_degrees) % 360.0 if math.isfinite(course_degrees) else 0.0
+    )
+    rmc_mode = "D" if safe_quality == 2 else ("N" if safe_quality == 0 else "A")
+
     return {
         1: nmea_sentence(
-            f"GPGGA,{clock},{lat},{north},{lon},{east},1,08,0.9,10.0,M,0.0,M,,"),
-        # 沿用本机曾采纳的运动字段；它们不能保证绕过系统完整性筛查。
+            f"GPGGA,{clock},{lat},{north},{lon},{east},{safe_quality},"
+            f"{safe_sats:02d},{safe_hdop:.1f},{safe_alt:.1f},M,0.0,M,,"
+        ),
         2: nmea_sentence(
-            f"GPRMC,{clock},A,{lat},{north},{lon},{east},5.0,90.0,{date},,,A"),
+            f"GPRMC,{clock},A,{lat},{north},{lon},{east},"
+            f"{safe_speed:.1f},{safe_course:.1f},{date},,,{rmc_mode}"
+        ),
     }
+
+
+def void_location_sentences(when: Optional[datetime] = None) -> dict[int, str]:
+    """生成标准 NMEA 无效定位报文（GGA quality=0 / RMC status=V），用于卡尔曼复位与退场失锁。"""
+    when = (when or datetime.now(UTC)).astimezone(UTC)
+    clock = when.strftime("%H%M%S") + f".{when.microsecond // 1000:03d}"
+    date = when.strftime("%d%m%y")
+    return {
+        1: nmea_sentence(
+            f"GPGGA,{clock},0000.0000,N,00000.0000,E,0,00,99.9,0.0,M,0.0,M,,"
+        ),
+        2: nmea_sentence(
+            f"GPRMC,{clock},V,,,,,0.0,0.0,{date},,,N"
+        ),
+    }
+
+
+def apply_micro_jitter(
+    latitude: float,
+    longitude: float,
+    radius_meters: float = DEFAULT_MICRO_JITTER_METERS,
+    rng: Optional[random.Random] = None,
+) -> tuple[float, float]:
+    """在不改写目标基准坐标的前提下生成亚米级圆盘随机微漂移。"""
+    validate_coordinates(latitude, longitude)
+    if not math.isfinite(radius_meters) or radius_meters <= 0:
+        return float(latitude), float(longitude)
+    generator = rng if rng is not None else random
+    angle = generator.uniform(0.0, 2.0 * math.pi)
+    distance = math.sqrt(generator.uniform(0.0, 1.0)) * float(radius_meters)
+    d_lat = (distance * math.cos(angle)) / 111_320.0
+    cos_lat = max(0.01, math.cos(math.radians(latitude)))
+    d_lon = (distance * math.sin(angle)) / (111_320.0 * cos_lat)
+    out_lat = min(90.0, max(-90.0, float(latitude) + d_lat))
+    out_lon = min(180.0, max(-180.0, float(longitude) + d_lon))
+    return out_lat, out_lon
 
 
 def location_message(sentences: list[str]) -> Message:
@@ -286,24 +356,25 @@ def location_message(sentences: list[str]) -> Message:
                    b"".join(text_parameter(0, s) for s in sentences))
 
 
-# 星座仿真（PRN, 仰角, 方位, 信噪比）：8 星、强信号、全天域分布
+# 星座仿真（PRN, 仰角, 方位, 信噪比）：12 星、强信号、全天域分布，与 GPGGA 12 星、HDOP 0.5 对齐
 _SIMULATED_CONSTELLATION = (
-    (4, 42, 292, 44), (5, 15, 43, 38), (9, 61, 184, 41), (12, 27, 118, 35),
-    (17, 68, 67, 45), (19, 21, 246, 40), (23, 84, 148, 42), (31, 25, 305, 39),
+    (2, 54, 18, 43), (4, 42, 292, 44), (5, 15, 43, 38), (9, 61, 184, 41),
+    (12, 27, 118, 35), (15, 36, 224, 40), (17, 68, 67, 45), (19, 21, 246, 40),
+    (23, 84, 148, 46), (25, 48, 336, 42), (28, 31, 88, 37), (31, 25, 305, 39),
 )
 
 
 def supplementary_sentences() -> list[str]:
     """GSA/GSV 星座细节，随 GGA 同包发送。
 
-    字段与 GGA 卫星数/HDOP 保持一致。此前远场对照已证实这些句子
+    字段与 GGA 卫星数（12）/HDOP（0.5）保持一致。此前远场对照已证实这些句子
     不能单独解除动态 positionDiffBound，也不保证提升系统信任等级。
     """
     sats = len(_SIMULATED_CONSTELLATION)
     active = ",".join(f"{prn:02d}" for prn, *_ in _SIMULATED_CONSTELLATION)
-    # PDOP/HDOP/VDOP 与 GGA 的 08 星、HDOP 0.9 对齐；PRN 槽位必须占满 12 个
+    # PDOP/HDOP/VDOP 与 GGA 的 12 星、HDOP 0.5 对齐；12 个 PRN 槽位全部占满
     gsa = nmea_sentence(
-        f"GPGSA,A,3,{active},,,,,2.0,0.9,1.8")
+        f"GPGSA,A,3,{active},1.2,0.5,1.1")
     gsv_total = (sats + 3) // 4
     views = []
     for index in range(gsv_total):
@@ -713,7 +784,7 @@ class Iap2Link:
             self.sequence = (self.sequence + 1) & 0xFF
             payload = raw[offset:offset + chunk]
             acknowledged = False
-            for attempt in range(4):
+            for attempt in range(LINK_MAX_SEND_ATTEMPTS):
                 await self._write(Packet(
                     FLAG_ACK, self.sequence, self.peer_sequence,
                     self.session, payload))
@@ -733,6 +804,43 @@ class Iap2Link:
                 self.emit(event="retransmit", attempt=attempt + 1)
             if not acknowledged:
                 raise TimeoutError("Peer did not acknowledge data")
+
+    async def send_best_effort(self, message: Message, timeout: float = 0.25) -> bool:
+        """单次限时尽力发送（不重传、不抛网络异常），专用于复位与退场清理。"""
+        raw = message.encode()
+        self._trace_message("tx", message)
+        chunk = max(1, self.maximum_packet - 10)
+        for offset in range(0, len(raw), chunk):
+            self.sequence = (self.sequence + 1) & 0xFF
+            payload = raw[offset:offset + chunk]
+            try:
+                await asyncio.wait_for(
+                    self._write(Packet(
+                        FLAG_ACK, self.sequence, self.peer_sequence,
+                        self.session, payload)),
+                    timeout=timeout,
+                )
+                deadline = asyncio.get_running_loop().time() + min(0.2, timeout)
+                while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+                    packet = await self._read(remaining)
+                    await self.accept(packet)
+                    if (packet.flags & FLAG_ACK
+                            and packet.acknowledgement == self.sequence):
+                        break
+            except (TimeoutError, OSError, ConnectionError, ProtocolError, EOFError):
+                return False
+        return True
+
+    async def send_reset(self, timeout: float = 0.35) -> bool:
+        """主动发送 iAP2 RST 控制包，提示系统立即卸载外设 GPS 会话。"""
+        try:
+            await asyncio.wait_for(
+                self._write(Packet(FLAG_RST, self.sequence, self.peer_sequence)),
+                timeout=timeout,
+            )
+            return True
+        except (TimeoutError, OSError, ConnectionError, ProtocolError):
+            return False
 
     async def receive(self, timeout: float = 10.0) -> Message:
         deadline = asyncio.get_running_loop().time() + timeout
@@ -769,6 +877,7 @@ class LocationTarget:
     """可变定位目标：会话运行期间修改字段即实现热更新（连接器 update 接口依赖此语义）。"""
     latitude: float
     longitude: float
+    version: int = 0
 
 
 class AccessoryLocationSession:
@@ -782,18 +891,92 @@ class AccessoryLocationSession:
         self.identity = identity
         self.emit = emit
         self.carplay = carplay
+        self._fast_burst_until: float = 0.0
+        self._pending_kalman_reset: bool = False
+        self._burst_motion_remaining: int = 0
+        self._wakeup_event: Optional[asyncio.Event] = None
+
+    def notify_target_updated(
+        self,
+        *,
+        reset_kalman: bool = True,
+        burst_seconds: float = 10.0,
+    ) -> None:
+        """通知运行中会话坐标已更新：触发 Kalman 复位脉冲与高频突发锁定。"""
+        if reset_kalman:
+            self._pending_kalman_reset = True
+            self._burst_motion_remaining = max(self._burst_motion_remaining, 2)
+        if burst_seconds > 0:
+            try:
+                now = asyncio.get_running_loop().time()
+                self._fast_burst_until = max(
+                    self._fast_burst_until, now + float(burst_seconds))
+            except RuntimeError:
+                pass
+        if self._wakeup_event is not None:
+            self._wakeup_event.set()
+
+    async def _send_void_pulse(self, active: set[int]) -> bool:
+        if not active:
+            return False
+        sender = getattr(self.link, "send_best_effort", None)
+        if sender is None:
+            return False
+        void_map = void_location_sentences()
+        sentences = [void_map[i] for i in sorted(active) if i in void_map]
+        if not sentences:
+            return False
+        return bool(await sender(location_message(sentences), timeout=0.2))
+
+    async def _send_graceful_teardown(
+        self,
+        active: set[int],
+        target: LocationTarget,
+    ) -> None:
+        """3 步优雅退场：精度降级 (HDOP=35) -> Void 失效包 -> iAP2 RST 链路复位。"""
+        best_effort = getattr(self.link, "send_best_effort", None)
+        reset_sender = getattr(self.link, "send_reset", None)
+        if active and best_effort is not None:
+            try:
+                validate_coordinates(target.latitude, target.longitude)
+                degraded_map = location_sentences(
+                    target.latitude,
+                    target.longitude,
+                    hdop=35.0,
+                    fix_quality=1,
+                    satellites=4,
+                )
+                degraded_sentences = [
+                    degraded_map[i] for i in sorted(active) if i in degraded_map
+                ]
+                if degraded_sentences:
+                    await best_effort(
+                        location_message(degraded_sentences), timeout=0.2)
+                    await asyncio.sleep(0.04)
+            except (ValueError, OSError, ConnectionError, ProtocolError):
+                pass
+            if await self._send_void_pulse(active):
+                self.emit(event="location_void_sent", sentences=sorted(active))
+                await asyncio.sleep(0.04)
+        if reset_sender is not None and await reset_sender(timeout=0.3):
+            self.emit(event="iap2_link_reset_sent")
+            await asyncio.sleep(0.04)
 
     async def run(self, latitude: Optional[float] = None,
                   longitude: Optional[float] = None, *,
                   send: bool = True, duration: float = 60.0,
                   interval: float = 1.0,
-                  target: Optional[LocationTarget] = None) -> SessionSummary:
+                  target: Optional[LocationTarget] = None,
+                  stop_event: Optional[asyncio.Event] = None,
+                  fast_burst_seconds: float = 0.0,
+                  micro_jitter_meters: float = 0.0) -> SessionSummary:
         summary = SessionSummary()
         active: set[int] = set()
         peer_intervals: dict[int, float] = {}
         last_sent: dict[int, float] = {}
         bringup_sent = False
         carplay_sessions_started = 0
+        self._wakeup_event = asyncio.Event()
         if target is None:
             if send:
                 if latitude is None or longitude is None:
@@ -802,18 +985,61 @@ class AccessoryLocationSession:
             target = LocationTarget(latitude or 0.0, longitude or 0.0)
         else:
             validate_coordinates(target.latitude, target.longitude)
-        deadline = asyncio.get_running_loop().time() + duration
+        seen_target_version = target.version
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + duration
         try:
-            while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+            while (remaining := deadline - loop.time()) > 0:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if target.version != seen_target_version:
+                    seen_target_version = target.version
+                    if fast_burst_seconds > 0:
+                        self.notify_target_updated(
+                            reset_kalman=True,
+                            burst_seconds=fast_burst_seconds,
+                        )
+                self._wakeup_event.clear()
+
+                now = loop.time()
+                slice_timeout = min(0.15, remaining)
+                if send and summary.identified and summary.authenticated and active:
+                    if self._pending_kalman_reset:
+                        slice_timeout = min(slice_timeout, 0.02)
+                    else:
+                        burst_active = now < self._fast_burst_until
+                        next_due = min(
+                            (
+                                last_sent[i] + (
+                                    FAST_BURST_INTERVAL
+                                    if burst_active
+                                    else max(interval, peer_intervals.get(i, MIN_SEND_INTERVAL))
+                                )
+                                if i in last_sent
+                                else now
+                            )
+                            for i in active
+                        )
+                        slice_timeout = min(slice_timeout, max(0.01, next_due - now))
+
                 message: Optional[Message] = None
                 try:
-                    message = await self.link.receive(min(0.25, remaining))
+                    message = await self.link.receive(slice_timeout)
                 except TimeoutError:
                     pass
                 except (EOFError, ConnectionError):
                     # 对端关闭链路（拔线/重启）＝会话结束，按已完成状态返回
                     self.emit(event="link_closed")
                     return summary
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if target.version != seen_target_version:
+                    seen_target_version = target.version
+                    if fast_burst_seconds > 0:
+                        self.notify_target_updated(
+                            reset_kalman=True,
+                            burst_seconds=fast_burst_seconds,
+                        )
                 if message is not None:
                     fields = parse_parameters(message.body)
                     if message.identifier == MSG_IDENTIFY_START:
@@ -867,13 +1093,21 @@ class AccessoryLocationSession:
                             self.emit(event="carplay_availability_ignored")
                     elif message.identifier == MSG_LOCATION_START:
                         active = {i for i, b in fields if i in (1, 2) and not b}
+                        min_interval_floor = (
+                            MIN_PEER_INTERVAL if fast_burst_seconds > 0 else MIN_SEND_INTERVAL
+                        )
                         peer_intervals = {
-                            i - INTERVAL_PARAM_BASE: max(MIN_SEND_INTERVAL,
+                            i - INTERVAL_PARAM_BASE: max(min_interval_floor,
                                                          int.from_bytes(b, "big") / 1000)
                             for i, b in fields
                             if i in (INTERVAL_PARAM_BASE + 1, INTERVAL_PARAM_BASE + 2)
                             and len(b) == 4}
                         last_sent.clear()
+                        if fast_burst_seconds > 0:
+                            self._fast_burst_until = max(
+                                self._fast_burst_until,
+                                loop.time() + float(fast_burst_seconds),
+                            )
                         self.emit(event="location_requested",
                                   sentences=sorted(active),
                                   intervals=peer_intervals)
@@ -884,15 +1118,39 @@ class AccessoryLocationSession:
                         # 确保 CarPlay LIVI 会话持续提供目标坐标，防止蓝点漂移回真实位置。
                         self.emit(event="location_stopped_keepalive")
                 if send and summary.identified and summary.authenticated and active:
-                    now = asyncio.get_running_loop().time()
+                    if self._pending_kalman_reset:
+                        self._pending_kalman_reset = False
+                        last_sent.clear()
+                        if await self._send_void_pulse(active):
+                            self.emit(event="kalman_reset_void_sent")
+                            await asyncio.sleep(0.05)
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    now = loop.time()
+                    burst_active = now < self._fast_burst_until
                     due = sorted(
                         i for i in active
                         if now - last_sent.get(i, -math.inf)
-                        >= max(interval, peer_intervals.get(i, MIN_SEND_INTERVAL)))
+                        >= (
+                            FAST_BURST_INTERVAL
+                            if burst_active
+                            else max(interval, peer_intervals.get(i, MIN_SEND_INTERVAL))
+                        ))
                     if due:
                         # 每次发送前重新读取并校验目标：支持运行中热更新坐标
                         validate_coordinates(target.latitude, target.longitude)
-                        sentences = location_sentences(target.latitude, target.longitude)
+                        send_lat, send_lon = (
+                            apply_micro_jitter(
+                                target.latitude, target.longitude, micro_jitter_meters)
+                            if micro_jitter_meters > 0
+                            else (target.latitude, target.longitude)
+                        )
+                        speed_knots = 0.0
+                        if self._burst_motion_remaining > 0:
+                            self._burst_motion_remaining -= 1
+                            speed_knots = 0.4
+                        sentences = location_sentences(
+                            send_lat, send_lon, speed_knots=speed_knots)
                         payload = [sentences[i] for i in due]
                         if 1 in due:
                             # GGA 在发时附带与卫星数一致的星座细节（GSA/GSV）
@@ -905,8 +1163,11 @@ class AccessoryLocationSession:
                             self.emit(
                                 event="location_link_acknowledged",
                                 count=summary.location_packets_acknowledged)
+            if stop_event is not None and stop_event.is_set() and summary.authenticated:
+                await self._send_graceful_teardown(active, target)
             return summary
         finally:
+            self._wakeup_event = None
             self.emit(event="finished",
                       identified=summary.identified,
                       authenticated=summary.authenticated,
@@ -951,7 +1212,13 @@ async def _run(args: argparse.Namespace) -> None:
             args.longitude if args.command == "send" else None,
             send=args.command == "send",
             duration=args.duration,
-            interval=getattr(args, "interval", 1.0))
+            interval=getattr(args, "interval", 1.0),
+            fast_burst_seconds=getattr(args, "fast_burst", 0.0),
+            micro_jitter_meters=(
+                DEFAULT_MICRO_JITTER_METERS
+                if getattr(args, "micro_jitter", False)
+                else 0.0
+            ))
         if args.command == "send" and not summary.authenticated:
             _emit_json(event="warning",
                        detail="session ended before authentication succeeded")
@@ -978,6 +1245,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             command.add_argument("--latitude", type=float, required=True)
             command.add_argument("--longitude", type=float, required=True)
             command.add_argument("--interval", type=float, default=1.0)
+            command.add_argument("--fast-burst", type=float, default=0.0)
+            command.add_argument("--micro-jitter", action="store_true")
     args = parser.parse_args(argv)
     if not math.isfinite(args.duration) or not 0 < args.duration <= 3600:
         parser.error("duration must be between 0 and 3600 seconds")

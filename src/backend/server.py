@@ -88,7 +88,7 @@ try:
     # CI 打 tag 构建时由 build_connector.py 注入（build/version_stamp/_version.py）
     from _version import VERSION  # type: ignore[import-not-found]
 except Exception:
-    VERSION = "1.5.1"
+    VERSION = "1.5.2"
 
 # 能力协商标志：本版连接器尊重工作台显式选择的 DNS 模式（不再按 iOS 主版本覆盖），
 # 并允许 iOS 26 使用「USB 配件定位 + DNS 抑制」组合方案。旧连接器不声明该能力，
@@ -316,6 +316,8 @@ class AccessoryStartRequest(BaseModel):
     )
     udid: Optional[str] = Field(None, description="Device identifier (USB selection hint)")
     interval: float = Field(1.0, ge=1.0, le=60.0, description="NMEA send interval in seconds")
+    micro_jitter: bool = Field(
+        False, description="Apply optional +-0.6m GNSS micro-jitter to NMEA output")
 
 
 class AccessoryUpdateRequest(BaseModel):
@@ -545,10 +547,22 @@ ACCESSORY_USB_PREFLIGHT_DETAIL = (
     "No USB-connected iPhone matches the selected device. Connect this iPhone "
     "with a data cable, unlock it, and retry enhanced location."
 )
+ACCESSORY_IPAD_UNSUPPORTED_DETAIL = (
+    "iPadOS does not provide CarPlay/CarKit (com.apple.carkit.service); "
+    "accessory location is only supported on iPhone."
+)
+
+
+def _is_ipad_device(device: Dict) -> bool:
+    for field in ("raw_model", "product_type", "model"):
+        value = str(device.get(field) or "").strip().lower()
+        if value.startswith("ipad"):
+            return True
+    return False
 
 
 async def _ensure_usb_accessory_device(udid: Optional[str]) -> None:
-    """Reject a session whose *selected* device is explicitly not on USB.
+    """Reject unsupported iPad devices or sessions whose *selected* device is not on USB.
 
     The iAP2 runner is started in a background task, so a Wi-Fi-only phone
     silently reselected by the workbench used to be reported as a running
@@ -568,6 +582,8 @@ async def _ensure_usb_accessory_device(udid: Optional[str]) -> None:
                if device.get('udid') == udid]
     if not matches:
         return  # not enumerated yet (reboot/unpaired); let the session diagnose
+    if all(_is_ipad_device(device) for device in matches):
+        raise HTTPException(status_code=400, detail=ACCESSORY_IPAD_UNSUPPORTED_DETAIL)
     if any(device.get('connection_type') == 'USB'
            and device.get('online') is not False for device in matches):
         return
@@ -721,9 +737,14 @@ async def accessory_location_start(req: AccessoryStartRequest):
                 if retargeting:
                     status = await accessory_manager.update(req.latitude, req.longitude)
                 else:
+                    start_kwargs = {
+                        "serial": req.udid,
+                        "interval": req.interval,
+                    }
+                    if req.micro_jitter:
+                        start_kwargs["micro_jitter"] = True
                     status = await accessory_manager.start(
-                        req.latitude, req.longitude,
-                        serial=req.udid, interval=req.interval)
+                        req.latitude, req.longitude, **start_kwargs)
                 _dns_target_udid = req.udid
                 _accessory_target_udid = req.udid
                 _enhanced_location_target_udid = req.udid

@@ -462,6 +462,13 @@ class CoreDeviceLocationManager:
                     lk = await create_using_usbmux(serial=serial, pair_timeout=2.0)
                     try:
                         dev_entry["ios_version"] = lk.all_values.get("ProductVersion")
+                        product_type = lk.all_values.get("ProductType")
+                        if product_type:
+                            dev_entry["raw_model"] = str(product_type)
+                            dev_entry["model"] = IOS_MODEL_MAP.get(str(product_type), str(product_type))
+                        device_name = lk.all_values.get("DeviceName")
+                        if device_name:
+                            dev_entry["name"] = str(device_name)
                         if hasattr(lk, "get_developer_mode_status"):
                             dev_on = await lk.get_developer_mode_status()
                             dev_entry["developer_mode"] = dev_on
